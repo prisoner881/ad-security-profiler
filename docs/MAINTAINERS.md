@@ -32,7 +32,7 @@ Each area lists the files it covers. Any change to an area needs approval from o
 | Database schema | `schema_init.sql`, `migrations/`, `schema_setup.py` | @prisoner881 |
 | Collector daemon | `collector_daemon.py`, `platform_client.py`, `collector_daemon.example.toml`, `docs/DAEMON.md` | @prisoner881 |
 | Container packaging | `Dockerfile`, `.dockerignore`, `docker/`, `docs/CONTAINER.md` | @prisoner881 |
-| Documentation | `docs/SETUP.md`, `docs/RELEASE_NOTES.md`, `docs/MAINTAINERS.md`, `docs/DAEMON.md`, `docs/CONTAINER.md`, `docs/PERMISSIONS.md` | @prisoner881 |
+| Documentation | `docs/SETUP.md`, `docs/RELEASE_NOTES.md`, `docs/MAINTAINERS.md`, `docs/DAEMON.md`, `docs/CONTAINER.md`, `docs/PERMISSIONS.md`, `docs/HANDOFF.md` | @prisoner881 |
 
 ## Maintainer responsibilities
 
