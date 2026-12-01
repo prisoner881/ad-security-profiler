@@ -29,7 +29,7 @@ Each area lists the files it covers. Any change to an area needs approval from o
 | Finding and inventory plugins | `plugins/`, `docs/COMPLIANCE_TAGS.md` | @prisoner881 |
 | Database schema | `schema_init.sql`, `migrations/`, `schema_setup.py` | @prisoner881 |
 | Tests | `tests/`, `.github/workflows/tests.yml` | @prisoner881 |
-| Documentation | `docs/SETUP.md`, `docs/RELEASE_NOTES.md`, `docs/MAINTAINERS.md`, `docs/PERMISSIONS.md` | @prisoner881 |
+| Documentation | `docs/SETUP.md`, `docs/RELEASE_NOTES.md`, `docs/MAINTAINERS.md`, `docs/PERMISSIONS.md`, `docs/HANDOFF.md` | @prisoner881 |
 
 ## Maintainer responsibilities
 
