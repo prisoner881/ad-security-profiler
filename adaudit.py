@@ -2,7 +2,7 @@
 """
 adaudit.py -- AD Security & Compliance Plugin Runner
 ======================================================
-VERSION: 1.0.12+standalone
+VERSION: 1.0.13+standalone
 
 Companion to adprofiler.py. Where adprofiler.py collects AD data,
 adaudit.py analyzes it: discovers every plugin file in plugins/, runs each
@@ -32,6 +32,17 @@ DESIGN:
       as: (status, object_guid, stig_severity, stig_reference,
       tool_severity, tool_reference, fd_severity, summary, detail).
       Zero rows returned = clean pass, nothing to report.
+    - [v1.0.13] Tenants with no on-premises Active Directory: a client
+      collected only by entra_graph_collector.py --entra-only (1.0.9) is
+      evaluated from its Entra-only collection run (a sync_run marked
+      capability_probe_result.entra_only). Every check that reads AD data
+      (any ad_intel table or view that is not Entra or NEUTRAL_RELATIONS,
+      unless the plugin sets PLUGIN["runs_without_ad"]) is
+      NOT ASSESSED and its query is not run; the AD inventories are left
+      out of the workbook; the console and the Summary tab say the run was
+      Entra-only. An Entra-only run is evaluated only for a client with no
+      successful AD collection. --skip-entra is refused for an Entra-only
+      run. No schema change.
     - [v1.0.12] Needs schema v51 (REQUIRED_SCHEMA_VERSION): the user
       inventory (plugin 8001 v1.3) and the new inventory of Entra accounts
       not linked to AD (plugin 8005) read the e-mail address columns and
@@ -291,7 +302,7 @@ import psycopg2.extras
 import run_lock  # [v1.0.2] one run at a time, see run_lock.py
 import secret_input  # [v1.0.6] secrets from the environment, a file or a prompt
 
-VERSION = "1.0.12+standalone"
+VERSION = "1.0.13+standalone"
 
 # [test-candidate-branch] Always overwritten by main() from
 # --pg-host/--pg-port/--pg-dbname/--pg-user/--pg-password before
@@ -581,6 +592,12 @@ def discover_plugins(plugins_dir):
             fail(path, "sysvol_optional must be True or False", plugin)
             continue
 
+        # [v1.0.13] True: the plugin reads AD data only to add detail and still
+        # assesses a client with no on-premises AD (Entra-only run).
+        if not isinstance(plugin.get("runs_without_ad", False), bool):
+            fail(path, "runs_without_ad must be True or False", plugin)
+            continue
+
         pid = plugin["plugin_id"]
         if pid in seen_ids:
             fail(path, f"plugin_id {pid} already used by {seen_ids[pid]}", plugin)
@@ -721,6 +738,53 @@ OPTIONAL_DATA_SOURCES = [
      True),
 ]
 
+# [v1.0.13] Tables and views that do NOT hold on-premises AD data, besides the
+# Entra ones (entra_* / v_entra_*). On an Entra-only run (entra_graph_collector.py
+# --entra-only) every other relation in the ad_intel schema counts as AD data
+# (ad_relation_pattern()), so a table added later counts as AD until listed
+# here -- the safe direction: a check is NOT ASSESSED rather than passed on
+# empty tables.
+NEUTRAL_RELATIONS = frozenset({
+    "client", "sync_run", "schema_migration_history", "exception_waiver",
+    "control_catalog", "control_test", "control_evidence_fact", "control_evidence_run",
+    "control_evidence_run_plugin", "partition_maintenance_log", "partitioned_table_registry",
+    "push_catalogue_state",
+})
+
+
+def ad_relation_pattern(conn):
+    """[v1.0.13] A regex matching the name of any table or view in the ad_intel
+    schema that holds on-premises AD data (not Entra, not NEUTRAL_RELATIONS),
+    read from the database itself so a new AD table needs no change here."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'ad_intel' AND c.relkind IN ('r', 'p', 'v', 'm')
+               AND NOT c.relispartition AND c.relname !~ '^v?_?entra_';
+        """)
+        names = sorted({r[0] for r in cur.fetchall()} - NEUTRAL_RELATIONS, key=len, reverse=True)
+    conn.commit()
+    return re.compile(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b", re.IGNORECASE)
+
+
+def needs_ad(plugin, ad_pattern):
+    """[v1.0.13] The plugin reads on-premises AD data (ad_pattern, from
+    ad_relation_pattern()) and so cannot assess a client with no AD (an
+    Entra-only run), unless PLUGIN["runs_without_ad"] says it reads AD data
+    only to add detail."""
+    return bool(ad_pattern.search(plugin["query"])) and not plugin.get("runs_without_ad")
+
+
+# [v1.0.13] capability_probe_result key marking an Entra-only collection run
+# (entra_graph_collector.py ENTRA_ONLY_RUN_KEY).
+ENTRA_ONLY_RUN_KEY = "entra_only"
+
+
+def entra_only_run_sql(alias):
+    """[v1.0.13] SQL: the sync_run row (alias) is an Entra-only collection run."""
+    return f"COALESCE(({alias}.capability_probe_result ->> '{ENTRA_ONLY_RUN_KEY}')::boolean, false)"
+
+
 # [v0.9.2] Optional Entra data sources (entra_graph_collector.py 0.8.0,
 # schema v42), one entra_collection_status row each. A plugin lists the ones
 # it needs in PLUGIN["requires_sources"].
@@ -796,7 +860,8 @@ def is_entra_plugin(plugin):
                 or plugin.get("requires_sources"))
 
 
-def compute_not_assessed_ids(conn, client_id, run_id, finding_plugins, skip_entra=False):
+def compute_not_assessed_ids(conn, client_id, run_id, finding_plugins, skip_entra=False,
+                             ad_pattern=None):
     """plugin_ids that cannot assess anything for this client because their
     source data was not collected: [v0.8.0] Entra plugins with no Entra data
     at all, [v0.9.0] SYSVOL plugins when SYSVOL was never collected
@@ -809,9 +874,15 @@ def compute_not_assessed_ids(conn, client_id, run_id, finding_plugins, skip_entr
     whose query must not run at all (absent skip_query data, e.g. SYSVOL not
     read by run_id). A plugin with PLUGIN["sysvol_optional"] assesses
     without SYSVOL and is in neither set because of it. [v1.0.9] With
-    skip_entra (--skip-entra) every Entra plugin is in both sets."""
+    skip_entra (--skip-entra) every Entra plugin is in both sets. [v1.0.13]
+    On an Entra-only run (ad_pattern given) every plugin that needs AD data
+    (needs_ad()) is in both sets."""
     not_assessed_ids = set()
     skip_ids = set()
+    if ad_pattern is not None:
+        ad_ids = {p["plugin_id"] for p in finding_plugins if needs_ad(p, ad_pattern)}
+        not_assessed_ids |= ad_ids
+        skip_ids |= ad_ids
     if skip_entra:
         entra_ids = {p["plugin_id"] for p in finding_plugins if is_entra_plugin(p)}
         not_assessed_ids |= entra_ids
@@ -862,19 +933,33 @@ def get_latest_client_and_run(conn):
     """Single-client assumption for now, matching adprofiler.py's own
     current scope -- picks the most recently collected client and its
     latest successful sync_run. A --client-id flag can be added later
-    if/when multi-client support is needed."""
+    if/when multi-client support is needed.
+
+    [v1.0.13] Returns (client_id, run_id, client_name, completed_at,
+    entra_only). An Entra-only collection run (entra_graph_collector.py
+    --entra-only) is a candidate only for a client with no successful AD
+    collection, so it never stands in for a client's AD run."""
     with conn.cursor() as cur:
-        cur.execute("""
-            SELECT sr.client_id, sr.run_id, c.client_name, sr.completed_at
+        cur.execute(f"""
+            SELECT sr.client_id, sr.run_id, c.client_name, sr.completed_at,
+                   {entra_only_run_sql('sr')} AS entra_only
             FROM sync_run sr
             JOIN client c ON c.client_id = sr.client_id
             WHERE sr.status = 'succeeded'
+              AND (NOT {entra_only_run_sql('sr')}
+                   OR NOT EXISTS (
+                       SELECT 1 FROM sync_run ad
+                        WHERE ad.client_id = sr.client_id AND ad.status = 'succeeded'
+                          AND NOT {entra_only_run_sql('ad')}))
             ORDER BY sr.completed_at DESC
             LIMIT 1;
         """)
         row = cur.fetchone()
+    conn.commit()
     if row is None:
-        raise RuntimeError("No successful sync_run found -- run adprofiler.py first.")
+        raise RuntimeError("No successful collection found -- run adprofiler.py first (or, for "
+                           "a tenant with no on-premises Active Directory, "
+                           "entra_graph_collector.py --entra-only).")
     return row
 
 
@@ -1453,7 +1538,8 @@ def print_inventory_report(inventory_results):
     print("=" * 78)
 
 
-def write_excel_report(plugin_summaries, all_findings, inventory_results, filename, compliance=None):
+def write_excel_report(plugin_summaries, all_findings, inventory_results, filename, compliance=None,
+                       notes=()):
     """[test-candidate-branch] Excel companion to the console report,
     for a test client + reviewer going through results together --
     easier to filter/sort/skim in a spreadsheet than a scrollback
@@ -1552,6 +1638,12 @@ def write_excel_report(plugin_summaries, all_findings, inventory_results, filena
     ws_summary.auto_filter.ref = ws_summary.dimensions
     for col_idx, width in enumerate([28, 8, 8, 8, 8, 14, 14], start=1):
         ws_summary.column_dimensions[get_column_letter(col_idx)].width = width
+    # [v1.0.13] Notes about the run (an Entra-only collection), below the table.
+    if notes:
+        ws_summary.append([])
+        for note in notes:
+            ws_summary.append([note])
+            ws_summary.cell(row=ws_summary.max_row, column=1).font = Font(bold=True)
 
     # --- [v0.8.0] Compliance Summary tab: one row per framework ---
     # Each control counts once, in the column of its worst plugin result
@@ -1825,8 +1917,30 @@ def main():
 
     conn = connect_postgres()
     check_schema_version(conn)
-    client_id, run_id, client_name, completed_at = get_latest_client_and_run(conn)
+    client_id, run_id, client_name, completed_at, entra_only = get_latest_client_and_run(conn)
     log(f"Analyzing latest collection for {client_name} (run_id={run_id}, {completed_at})")
+    # [v1.0.13] A tenant with no on-premises AD (entra_graph_collector.py --entra-only).
+    run_notes = []
+    ad_pattern = ad_relation_pattern(conn) if entra_only else None
+    if entra_only:
+        if args.skip_entra:
+            log("[ERROR] --skip-entra: this client's collection is Entra-only (no on-premises "
+                "Active Directory), so there would be nothing left to evaluate. Run without "
+                "--skip-entra once entra_graph_collector.py --entra-only has succeeded.")
+            return EXIT_FATAL
+        ad_finding = [p for p in finding_plugins if needs_ad(p, ad_pattern)]
+        ad_inventory = [p for p in inventory_plugins if needs_ad(p, ad_pattern)]
+        inventory_plugins = [p for p in inventory_plugins if not needs_ad(p, ad_pattern)]
+        log(f"Entra-only collection (no on-premises Active Directory): {len(ad_finding)} check(s) "
+            f"that need AD data are NOT ASSESSED and were not run"
+            + (f"; {len(ad_inventory)} AD inventory listing(s) left out" if ad_inventory else "")
+            + ".")
+        run_notes.append(
+            f"Entra-only collection: this client has no on-premises Active Directory "
+            f"(entra_graph_collector.py --entra-only). The {len(ad_finding)} check(s) that need "
+            f"AD data are NOT ASSESSED"
+            + (f", and the {len(ad_inventory)} AD inventory listing(s) are left out" if ad_inventory
+               else "") + ".")
 
     # Single shared timestamp for everything this run writes/closes -- same
     # "one run, one timestamp" principle adprofiler.py itself uses, so every
@@ -1854,16 +1968,20 @@ def main():
         # leaves its open findings open instead of closing them as remediated.
         not_assessed_ids, skip_ids = compute_not_assessed_ids(conn, client_id, run_id,
                                                               finding_plugins,
-                                                              skip_entra=args.skip_entra)
+                                                              skip_entra=args.skip_entra,
+                                                              ad_pattern=ad_pattern)
         entra_skipped = ({p["plugin_id"] for p in finding_plugins if is_entra_plugin(p)}
                          if args.skip_entra else set())
         if entra_skipped:
             log(f"--skip-entra: the Entra ID data was not collected for this evaluation: "
                 f"{len(entra_skipped)} Entra check(s) are NOT ASSESSED and were not run against "
                 f"older Entra data.")
-        if skip_ids - entra_skipped:
+        ad_skipped = ({p["plugin_id"] for p in finding_plugins if needs_ad(p, ad_pattern)}
+                      if entra_only else set())
+        if skip_ids - entra_skipped - ad_skipped:
             log(f"SYSVOL (Group Policy content) was not read by this collection run "
-                f"(adprofiler.py --sysvol): {len(skip_ids - entra_skipped)} Group Policy check(s) "
+                f"(adprofiler.py --sysvol): {len(skip_ids - entra_skipped - ad_skipped)} Group "
+                f"Policy check(s) "
                 f"are NOT ASSESSED and were not run against older Group Policy data.")
         not_assessed_kept = 0
         plugin_errors = {}
@@ -2000,6 +2118,8 @@ def main():
     if finding_plugins:
         print_report(plugin_summaries, all_findings)
         print_compliance_summary(compliance)
+        for note in run_notes:  # [v1.0.13] repeated under the report
+            log(note)
 
     inventory_results = []
     if inventory_plugins:
@@ -2024,7 +2144,7 @@ def main():
         args.report_dir.mkdir(parents=True, exist_ok=True)
         excel_filename = str(args.report_dir / f"adaudit-findings_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
         write_excel_report(plugin_summaries, all_findings, inventory_results, excel_filename,
-                           compliance)
+                           compliance, notes=run_notes)
         log(f"Wrote Excel findings report to {excel_filename}")
 
     # Repeated at the very end so it's the last thing on screen, not

@@ -43,14 +43,19 @@ privileged.
 [v1.2] Ages are measured from the time of the Entra collection being evaluated
 (entra_user.collected_at), not from when adaudit.py runs, so evaluating the same data later gives
 the same result.
+
+[v1.3] Runs on an Entra-only run (no on-premises AD, entra_graph_collector.py
+--entra-only): AD data only fills the ad_last_logon_timestamp detail, which
+is then null (runs_without_ad).
 """
 
 PLUGIN = {
     "plugin_id": 10042,
     "category": "Hybrid Identity",
     "name": "Stale Enabled Entra ID Member Account",
-    "version": "1.2",
-    "revision_date": "2026-10-30",
+    "version": "1.3",
+    "revision_date": "2026-12-03",
+    "runs_without_ad": True,
     "control_id": "HYBRID-10042",
     "requires_sources": ["sign_in_activity"],
     "framework_tags": [

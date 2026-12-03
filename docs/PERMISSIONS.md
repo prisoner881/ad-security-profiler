@@ -266,7 +266,7 @@ says `Application` for every permission.
 | `RoleManagement.Read.Directory` | Directory roles and their holders, role definitions, custom-role assignments, PIM eligible and time-bound assignments | Entra ID P2 for the PIM data |
 | `Policy.Read.All` | Security Defaults, Conditional Access, authorization (user consent, guest) policy, authentication methods, cross-tenant access, admin consent requests, app management and federated token validation policies, named locations | Entra ID P1 for Conditional Access |
 | `Application.Read.All` | App registrations, service principals, their owners, credentials (expiry dates only) and federated identity credentials | – |
-| `Directory.Read.All` | Groups and members, permission grants, domains, licences, directory settings, partner contracts, administrative units, devices | – |
+| `Directory.Read.All` | Groups and members, permission grants, domains, licences, directory settings, partner contracts, administrative units, devices; the tenant's organization record (its name and initial domain name the client record of a tenant with no on-premises AD, `--entra-only`) | – |
 
 **Optional.** Each one unlocks more checks; grant only those you want.
 Without one, or without its licence, the checks that need it are reported

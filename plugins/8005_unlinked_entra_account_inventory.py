@@ -27,6 +27,12 @@ otherMails by anyone who can edit the account.
 
 Data: entra_user, v_entra_user_address, v_entra_ad_address_match,
 directory_object (schema v51).
+
+[v1.1] Also listed for a tenant with no on-premises AD (an Entra-only run,
+entra_graph_collector.py --entra-only): there every Entra user is unlinked,
+so this is the tenant's user inventory -- why_unlinked says 'cloud-only',
+'guest', or 'synced from a domain not collected' for a user synced from an
+AD that is not collected (runs_without_ad).
 """
 
 PLUGIN = {
@@ -34,8 +40,9 @@ PLUGIN = {
     "plugin_type": "inventory",
     "category": "Inventory",
     "name": "Entra Accounts Not Linked to AD",
-    "version": "1.0",
-    "revision_date": "2026-11-24",
+    "version": "1.1",
+    "revision_date": "2026-12-03",
+    "runs_without_ad": True,
     "description": (
         "Snapshot listing of every Microsoft Entra ID user with no exact link to an AD "
         "account (cloud-only accounts, guests, accounts synced from a domain that was not "

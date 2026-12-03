@@ -1,5 +1,78 @@
 # Release Notes
 
+## Tenants with no on-premises Active Directory (2026-12-03)
+
+ADProfiler can now assess a Microsoft Entra ID tenant that has no
+on-premises Active Directory. Only the Entra ID collector and `adaudit.py`
+run; every check that needs AD data is reported NOT ASSESSED, never as a
+pass. No schema change, and nothing changes for AD or hybrid environments.
+
+### Components
+
+| Component | Version |
+|---|---|
+| `entra_graph_collector.py` | 1.0.9 |
+| `adaudit.py` | 1.0.13+standalone |
+| Plugins 5022, 8005, 10042, 10043, 10097 | 1.1, 1.1, 1.3, 1.3, 1.1 |
+| PostgreSQL schema | v51 (unchanged) |
+
+Other components are unchanged. No new Graph permission: the tenant's
+organization record is read under `Directory.Read.All`, already required.
+
+### Changes
+
+- **`entra_graph_collector.py --entra-only`.** Used instead of
+  `--domain-fqdn` / `--client-id`, with the same command every run:
+  - The first run creates the client record for the tenant itself, named
+    after the tenant and keyed by its initial `*.onmicrosoft.com` domain.
+    Later runs find it. No AD domain can have that name, so an AD
+    collection never merges into it.
+  - Every run is recorded as an Entra-only collection run (a `sync_run`
+    row with no domain controller, marked
+    `capability_probe_result.entra_only`): `running` while it collects,
+    then `succeeded`, or `failed` with the reason.
+  - It refuses a client that already has AD collections.
+- **`adaudit.py`.** An Entra-only run is evaluated like any other, except:
+  - every check whose query reads AD tables or views is NOT ASSESSED and
+    not run (293 checks at present); its open findings stay open;
+  - the AD inventories (users, computers, groups, subnets) are left out
+    of the workbook;
+  - the console and the workbook's Summary tab say the run was Entra-only;
+  - `--skip-entra` is refused, since nothing would be left to run.
+  
+  An Entra-only run is evaluated only for a client with no successful AD
+  collection, so it never stands in for a hybrid client's AD run. The list
+  of AD tables is read from the database (every `ad_intel` table or view
+  that is not Entra and not `NEUTRAL_RELATIONS`), so a new AD table is
+  covered without a code change.
+- **Plugins that read AD only for detail** now declare
+  `runs_without_ad` and still run on an Entra-only run:
+  - 10042 and 10043 (stale accounts): the AD last-logon detail is empty;
+  - 10097 (krbtgt synchronized to Entra ID): matched by its Entra name;
+  - 8005 (Entra accounts not linked to AD): lists every user of the tenant;
+  - 5022 (AD FS updates): a domain federated to AD FS still raises the
+    advisory; its summary now says no farm was found in the collected AD.
+- **Tests.** `tests/test_entra_only.py` (6 tests) runs the Entra-only path
+  against PostgreSQL 17: client and run creation, a full `adaudit.py` run
+  with every AD check NOT ASSESSED and no plugin errors, the `--skip-entra`
+  refusal, an AD collection preferred over an Entra-only one, and the AD
+  table pattern.
+
+### Coverage
+
+On an Entra-only run, 108 checks run (the Entra ID checks, Entra change
+detection, and four of the five plugins above) plus the unlinked-account
+inventory (8005). A cloud-only tenant already skips the on-premises parts of the
+Entra checks that have them (for example on-premises Password Protection,
+plugin 10083) from the tenant's `onPremisesSyncEnabled` setting.
+
+### Upgrading
+
+Replace `entra_graph_collector.py`, `adaudit.py` and the five plugin
+files. Existing AD and hybrid clients are unaffected. For a cloud-only
+tenant, see "Tenants with no on-premises Active Directory" in
+`docs/SETUP.md`, section 7.
+
 ## E-mail addresses and AD links (2026-11-24)
 
 Every e-mail address an account carries, on both sides, and more Entra ID

@@ -21,14 +21,19 @@ or, when the on-premises object is not in this collection, the Entra
 user's UPN or display name starts with 'krbtgt'. fail / high, one finding
 per Entra user (object_guid = md5('10097:' || client_id || ':' || Entra
 object id)).
+
+[v1.1] Runs on an Entra-only run (no on-premises AD, entra_graph_collector.py
+--entra-only): a synchronized krbtgt account is then found by its Entra
+name, as for an on-premises object outside the collection (runs_without_ad).
 """
 
 PLUGIN = {
     "plugin_id": 10097,
     "category": "Hybrid Identity",
     "name": "krbtgt Account Synchronized to Entra ID",
-    "version": "1.0",
-    "revision_date": "2026-10-22",
+    "version": "1.1",
+    "revision_date": "2026-12-03",
+    "runs_without_ad": True,
     "control_id": "HYBRID-10097",
     "framework_tags": [
         "NIST-800-53-AC-6",

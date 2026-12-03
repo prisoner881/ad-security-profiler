@@ -48,14 +48,14 @@ Each collection runs top to bottom: AD and SYSVOL through `adprofiler.py`, Entra
 
 ## Components and versions
 
-The collectors and the schema are identical on `standalone` and `development`. `development` adds three files: the daemon, the platform client and the push module.
+The schema and `adprofiler.py` are identical on `standalone` and `development`. `standalone` is ahead with Entra-only support (`entra_graph_collector.py` 1.0.9, `adaudit.py` 1.0.13+standalone, 3 December) is not on `development` yet. `development` adds three files: the daemon, the platform client and the push module.
 
 | File | Role | `standalone` | `development` |
 | --- | --- | --- | --- |
 | `adprofiler.py` | AD collector (LDAP); SCD2 history into PostgreSQL | 1.0.11 | 1.0.11 |
 | `sysvol_collector.py` | Group Policy and NETLOGON content over SMB (`adprofiler.py --sysvol`) | 1.2 | 1.2 |
-| `entra_graph_collector.py` | Entra ID collector (Microsoft Graph, application permissions) | 1.0.8 | 1.0.8 |
-| `adaudit.py` | Runs the plugins; console report and Excel workbook | 1.0.12+standalone | 1.0.12 |
+| `entra_graph_collector.py` | Entra ID collector (Microsoft Graph, application permissions); `--entra-only` for tenants with no AD | 1.0.9 | 1.0.8 |
+| `adaudit.py` | Runs the plugins; console report and Excel workbook | 1.0.13+standalone | 1.0.12 |
 | `schema_setup.py` | Creates or upgrades the schema; pre-migration `pg_dump` backup | 1.3 | 1.3 |
 | `run_lock.py` | One run at a time across all scripts | 1.1 | 1.1 |
 | `secret_input.py` | Passwords from a prompt, an option, an environment variable or a `_FILE` | 1.1+standalone | 1.1 |
@@ -123,6 +123,7 @@ There are 406 active plugins: 401 finding checks and 5 inventory reports, plus 5
 - **Not assessed:**
   - `requires_sources` names the Entra data sources a plugin needs; if one wasn't collected, the plugin shows NOT ASSESSED.
   - Plugins reading SYSVOL tables are skipped when SYSVOL wasn't read in that run.
+  - On an Entra-only run (`standalone` only, below), every plugin whose query names an AD table or view is skipped and NOT ASSESSED. The AD tables are every `ad_intel` relation that isn't `entra_*` / `v_entra_*` or in `NEUTRAL_RELATIONS` (`adaudit.py`), read from the database. `runs_without_ad: True` exempts a plugin that reads AD only for detail: 5022, 8005, 10042, 10043 and 10097 set it. About 108 plugins run; 293 checks and the four AD inventories are set aside.
 - **Framework tags:** NIST 800-53, SOC 2 and ISO 27001 (401 plugins each), NIST CSF (394), CIS v8 (387), MITRE ATT&CK (359), PCI DSS (348), HIPAA (262), DISA STIG (45), CVE advisories (38), CISA SCuBA (33). `docs/COMPLIANCE_TAGS.md` defines the tag sets.
 - **Standing advisory pattern:** where patch level or host configuration isn't visible, the plugin reports until someone waives it. The plugins using it are 5022 (AD FS), 5023 (DC November update), 6014 (NDES), 7010 (forest trusts) and 2048 (iSCSI CHAP).
 - **Shared SQL:** Entra privilege definitions (Tier 0 roles, privileged Graph permissions) are copied verbatim into each plugin that needs them. The copies are 10058–10078 and 10126, with 10064 as the reference.
@@ -136,6 +137,7 @@ A collection is always the same three steps against one database: AD, then Entra
    - Add `--ca-cert <ca.pem>` to verify the DC's certificate.
    - Add `--full-rescan` once after a migration that asks for it, as v51 does.
 3. **Entra ID:** `python3 entra_graph_collector.py --tenant-id <tenant> --app-id <app-id> --domain-fqdn <ad-domain> --pg-host <host> --pg-user <user> --pg-dbname <db>`.
+   - **No on-premises AD** (`standalone` only): skip step 2 and run step 3 with `--entra-only` instead of `--domain-fqdn`. The collector creates the client from the tenant (named after it, keyed by its initial `*.onmicrosoft.com` domain) and records each collection as an Entra-only `sync_run` (`capability_probe_result.entra_only`, watermark 0, no DC). `adaudit.py` evaluates that run with every AD check NOT ASSESSED. An Entra-only run is never picked for a client that has an AD collection.
 4. **Evaluate:** `python3 adaudit.py --pg-host <host> --pg-user <user> --pg-dbname <db> --report-dir <dir>`.
    - This writes `adaudit-findings_<timestamp>.xlsx`.
    - `--skip-entra` marks the Entra plugins NOT ASSESSED when step 3 failed.
@@ -157,11 +159,11 @@ A collection is always the same three steps against one database: AD, then Entra
 
 ## Testing and CI
 
-CI passes on both branches. The biggest gap is that no automated test runs a plugin's query against data.
+CI passes on both branches. The biggest gap is that no automated test checks AD plugin results against data; on `standalone`, `tests/test_entra_only.py` runs every Entra check against a small cloud-only tenant.
 
 | Branch | Tests | Workflow | What runs |
 | --- | --- | --- | --- |
-| `standalone` | 10 | `.github/workflows/tests.yml` | Every plugin loads and validates. The schema chain is tested against PostgreSQL 17: fresh install, upgrades, refusals, backups, and "upgraded equals fresh". |
+| `standalone` | 16 | `.github/workflows/tests.yml` | Every plugin loads and validates. The schema chain is tested against PostgreSQL 17: fresh install, upgrades, refusals, backups, and "upgraded equals fresh". Entra-only mode end to end: client and run creation, a full `adaudit.py` run with every AD check NOT ASSESSED, `--skip-entra` refused, AD collections preferred, and the AD table pattern. |
 | `development` | 42 | `.github/workflows/collector-image.yml` | The same tests, plus activation keys, health configuration, schedule and component versions. It then builds the amd64 + arm64 image. |
 
 - **Run locally:** `python -m unittest discover -s tests -t .`. The schema tests need these environment variables, or they skip:
@@ -182,6 +184,7 @@ The project went from an uploaded set of scripts (August 2026) to release 1.0 (2
 
 | Date | Where | Change |
 | --- | --- | --- |
+| 2026-12-03 | `standalone` | Tenants with no on-premises AD: `entra_graph_collector.py --entra-only` (1.0.9), `adaudit.py` 1.0.13+standalone, plugins 5022, 8005, 10042, 10043 and 10097 run without AD. No schema change. |
 | 2026-11-24 | `development` (pull request #55, `c3f0319`) | Ported the three November commits below from `standalone`. |
 | 2026-11-24 | `standalone` (`c72505e`) | Every e-mail address and more AD links (schema v51): collector 1.0.8, adprofiler 1.0.11, plugin 8001 v1.3, new inventory 8005. |
 | 2026-11-20 | `standalone` (`7a91ff9`) | 10 plugins from research, tool releases and Microsoft changes (1053, 2047, 2048, 9046, 9047, 10124–10128); 10075, 10030 and 5023 updated. |
@@ -222,6 +225,7 @@ Most conventions are written down in `docs/MAINTAINERS.md`. The ones that most o
   - Queries use `%(client_id)s` / `%(run_id)s`; a literal `%` is written `%%`.
   - Docstrings that contain registry paths are raw strings (`r"""`).
   - A tenant-wide finding's identity is `md5('<id>:' || client_id)::uuid`.
+  - An Entra plugin that also reads AD tables is NOT ASSESSED on an Entra-only run unless it sets `runs_without_ad: True`; set it only when AD data just adds detail.
 - **Docs:**
   - Everything is in `docs/`; documents refer to each other by file name.
   - `docs/PERMISSIONS.md` is client-facing: no script or configuration details.
@@ -240,6 +244,7 @@ Two items need FortifyData before their next release: confirming the push contra
 | Platform accepts the new USER inventory fields (`email_address_sources`, `linked_entra_accounts`, `likely_entra_accounts`; `email_addresses` now includes UPNs) | Ashad | Confirm the API accepts them, or have `adaudit_push.py` drop them. Plugin 8005 is not pushed. |
 | FortifyData's `development` lacks the 24 November work | Keith, Ashad | Merge the original repository's `development` (`140a398` to `c3f0319`); reconcile with manager mode's schema-at-start-up. |
 | No live run since the November changes | Repository owner | Run against the lab domain and tenant with `--sysvol` and a `--full-rescan`; tune 1053, 2047, 9045, 10125, 10128 and 2048. |
+| Entra-only support is on `standalone` only | Repository owner | Port to `development` by pull request when wanted (no schema change; `adaudit.py` there also needs the push path checked for an Entra-only run, and the daemon needs a way to run without AD). |
 | `release` is behind (1 November, schema v49) | Repository owner | Decide whether to bring it up from `development` or retire it. |
 | `development` release-note sections sit outside "Development branch (not yet released)" | Repository owner | Optional small pull request to move them in as dated subsections. |
 | No automated test runs plugin queries | Any developer | Add a database-backed regression suite to CI. |
@@ -257,6 +262,7 @@ Two items need FortifyData before their next release: confirming the push contra
   - 5023, 7010 and 2048 keep reporting until someone confirms and waives them.
   - 10128 and 10125 fire in most tenants.
   - Address-based "likely" links are leads, not proof of the same person.
+  - A tenant with an Entra-only client that later collects AD gets a second, hybrid client; the Entra-only client's history stays separate. `adaudit.py` still evaluates only the most recently collected client.
 - **Cosmetic:** the commit message of `a91bd50` on `development` says `adaudit.py 1.0.12+standalone`. The code and release notes correctly say 1.0.12.
 
 ## Where to find things

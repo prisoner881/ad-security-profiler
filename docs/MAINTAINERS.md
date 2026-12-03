@@ -100,7 +100,7 @@ From the repository root, with the dependencies installed:
 python -m unittest discover -s tests -t . -v
 ```
 
-The schema tests need a PostgreSQL 17 server and a role that may create databases (`ADPROFILER_TEST_PGHOST`, `_PGPORT`, `_PGUSER`, `_PGPASSWORD`; see `tests/test_schema_setup.py`), and `pg_dump` 17 for the backup and comparison tests. Without them those tests are skipped. CI runs everything. A pull request that changes behaviour adds or updates a test.
+The schema tests need a PostgreSQL 17 server and a role that may create databases (`ADPROFILER_TEST_PGHOST`, `_PGPORT`, `_PGUSER`, `_PGPASSWORD`; see `tests/test_schema_setup.py`), and `pg_dump` 17 for the backup and comparison tests. Without them those tests are skipped. `tests/test_entra_only.py` uses the same server to run an Entra-only collection and a full `adaudit.py` run. CI runs everything. A pull request that changes behaviour adds or updates a test.
 
 ## Releasing
 

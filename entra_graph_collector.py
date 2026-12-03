@@ -2,9 +2,22 @@
 """
 entra_graph_collector.py -- Microsoft Entra ID collector (Microsoft Graph)
 
-VERSION: 1.0.8
+VERSION: 1.0.9
 
 CHANGELOG:
+    1.0.9 - Tenants with no on-premises Active Directory: --entra-only.
+            The run finds, or creates on its first run, the client record
+            for the tenant itself (named after the tenant, keyed by its
+            initial *.onmicrosoft.com domain, which no AD domain can share)
+            instead of looking up one adprofiler.py created, and records an
+            Entra-only collection run (a sync_run row with no domain
+            controller, marked capability_probe_result.entra_only = true):
+            'running' while it collects, then 'succeeded', or 'failed' with
+            the reason. adaudit.py evaluates that run with every check that
+            needs AD data NOT ASSESSED. Reads /organization (covered by
+            Directory.Read.All). Without --entra-only nothing changes; it
+            refuses a client that already has AD collections.
+
     1.0.8 - Every e-mail address of every user, and more links to AD
             (schema v51; schema_setup.py applies it). The user read adds
             otherMails (alternate addresses -- for a guest, the address it
@@ -375,7 +388,15 @@ PG_DBNAME = "adprofiler"
 PG_USER = None
 PG_PASSWORD = None
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
+
+# [1.0.9] --entra-only: the collection run recorded for a tenant with no
+# on-premises AD. adaudit.py recognises it by capability_probe_result's
+# "entra_only" key (ENTRA_ONLY_RUN_KEY there); dc_queried says the same to
+# a person reading sync_run. collector_version is not a bare version number,
+# so the AD change-detection plugins' version checks never read it as one.
+ENTRA_ONLY_DC_QUERIED = "(none: Entra-only collection through Microsoft Graph)"
+ENTRA_ONLY_RUN_KEY = "entra_only"
 
 # [1.0.8] Lowest schema version this collector writes to: v51 added the
 # entra_user address and on-premises link columns.
@@ -1689,7 +1710,10 @@ def resolve_client_id(pg_conn, domain_fqdn=None, client_id_override=None):
     protecting against anything real, only creating a footgun. Second,
     --client-id is now available as a direct alternative: skips the
     domain_fqdn lookup (and its casing question) entirely for anyone
-    who'd rather just supply the GUID from the client table directly."""
+    who'd rather just supply the GUID from the client table directly.
+
+    [1.0.9] A tenant with no on-premises AD at all is collected with
+    --entra-only instead, which uses resolve_entra_only_client()."""
     if client_id_override:
         with pg_conn.cursor() as cur:
             cur.execute("SET search_path TO ad_intel, public;")
@@ -1718,6 +1742,117 @@ def resolve_client_id(pg_conn, domain_fqdn=None, client_id_override=None):
             "use --client-id instead to bypass this lookup entirely."
         )
     return row[0]
+
+
+def _is_entra_only_run_sql(alias):
+    """[1.0.9] SQL: the sync_run row (alias) is an Entra-only collection."""
+    return (f"COALESCE(({alias}.capability_probe_result ->> '{ENTRA_ONLY_RUN_KEY}')::boolean, "
+            f"false)")
+
+
+def resolve_entra_only_client(pg_conn, graph):
+    """[1.0.9] --entra-only: the client record for a tenant with no
+    on-premises AD, found -- or created on the first run -- from the
+    tenant's own organization record: named after the tenant, keyed by its
+    initial *.onmicrosoft.com domain (client.domain_fqdn). No AD domain can
+    have that name, so adprofiler.py never merges an AD collection into
+    this client; a tenant that later gains AD is collected as a new hybrid
+    client (adprofiler.py, then this collector without --entra-only).
+
+    Returns (client_id, tenant_id, initial_domain, tenant_name, created).
+    Refuses a client that already has AD collections."""
+    body = graph.get(
+        GRAPH_ORGANIZATION_URL + "?$select=id,displayName,verifiedDomains",
+        "the tenant's organization record",
+        forbidden_message=(
+            "Reading the tenant's organization record (/organization) was refused (HTTP "
+            "403). --entra-only needs it to name the client record; it is covered by the "
+            "Directory.Read.All application permission (docs/PERMISSIONS.md) -- check that "
+            "it is granted as an Application permission and admin-consented."),
+    )
+    orgs = body.get("value") or []
+    if not orgs:
+        raise CollectorAbort("Graph returned no organization record for this tenant; "
+                             "--entra-only cannot name the client record.")
+    org = orgs[0]
+    initial = next((d.get("name") for d in org.get("verifiedDomains") or []
+                    if d.get("isInitial") and d.get("name")), None)
+    if not initial:
+        raise CollectorAbort("The tenant's organization record lists no initial "
+                             "(*.onmicrosoft.com) domain; --entra-only cannot name the "
+                             "client record.")
+    initial = initial.lower()
+    tenant_name = (org.get("displayName") or "").strip() or initial
+    with pg_conn.cursor() as cur:
+        cur.execute("SET search_path TO ad_intel, public;")
+        cur.execute("""
+            INSERT INTO client (client_name, domain_fqdn) VALUES (%s, %s)
+            ON CONFLICT (domain_fqdn) DO NOTHING RETURNING client_id;
+        """, (tenant_name, initial))
+        row = cur.fetchone()
+        created = row is not None
+        if not created:
+            cur.execute("SELECT client_id FROM client WHERE lower(domain_fqdn) = %s;", (initial,))
+            row = cur.fetchone()
+        client_id = row[0]
+        cur.execute(f"""
+            SELECT count(*) FROM sync_run sr
+             WHERE sr.client_id = %s AND NOT {_is_entra_only_run_sql('sr')};
+        """, (client_id,))
+        ad_runs = cur.fetchone()[0]
+    if ad_runs:
+        pg_conn.rollback()
+        raise CollectorAbort(
+            f"The client record for {initial} already has {ad_runs} Active Directory "
+            "collection run(s) (adprofiler.py): it is not an Entra-only client. Run without "
+            "--entra-only, with --domain-fqdn or --client-id.")
+    pg_conn.commit()
+    return client_id, org.get("id"), initial, tenant_name, created
+
+
+def start_entra_only_run(pg_conn, client_id, tenant_id, initial_domain):
+    """[1.0.9] Records this --entra-only collection as a sync_run ('running'),
+    the run adaudit.py evaluates. Returns its run_id."""
+    probe = {ENTRA_ONLY_RUN_KEY: True, "tenant_id": tenant_id,
+             "initial_domain": initial_domain, "collector": "entra_graph_collector.py"}
+    with pg_conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO sync_run (client_id, dc_queried, naming_context, run_type, status,
+                                  collector_version, capability_probe_result)
+            VALUES (%s, %s, %s, 'baseline', 'running', %s, %s)
+            RETURNING run_id;
+        """, (client_id, ENTRA_ONLY_DC_QUERIED, f"tenant:{tenant_id or initial_domain}",
+              f"entra_graph_collector.py {VERSION}", json.dumps(probe)))
+        run_id = cur.fetchone()[0]
+    pg_conn.commit()
+    return run_id
+
+
+def finish_entra_only_run(pg_conn, run_id, succeeded, objects_seen=None, failure_reason=None):
+    """[1.0.9] Closes the --entra-only sync_run: 'succeeded' (USN watermark 0:
+    there is no domain controller; the column is required for a succeeded
+    run) or 'failed' with the reason. Best effort on failure: a database
+    that is gone leaves the run 'running', which adaudit.py never
+    evaluates."""
+    try:
+        pg_conn.rollback()
+        with pg_conn.cursor() as cur:
+            if succeeded:
+                cur.execute("""
+                    UPDATE sync_run SET status = 'succeeded', completed_at = now(),
+                           high_watermark_usn = 0, objects_seen = %s
+                     WHERE run_id = %s;
+                """, (objects_seen, run_id))
+            else:
+                cur.execute("""
+                    UPDATE sync_run SET status = 'failed', completed_at = now(),
+                           failure_reason = %s
+                     WHERE run_id = %s AND status = 'running';
+                """, ((failure_reason or "aborted")[:2000], run_id))
+        pg_conn.commit()
+    except psycopg2.Error:
+        if succeeded:
+            raise
 
 
 def _assigned_services(user):
@@ -3877,7 +4012,7 @@ def parse_args():
                               "adprofiler.py (e.g. contoso.local) -- used to find "
                               "the existing client record to enrich. Matched "
                               "case-insensitively. Required unless --client-id "
-                              "is given instead, or unless --version is given.")
+                              "is given instead (or --entra-only), or unless --version is given.")
     parser.add_argument("--client-id", default=None,
                          help="Alternative to --domain-fqdn: the client_id GUID "
                               "directly from the client table, bypassing the "
@@ -3887,6 +4022,13 @@ def parse_args():
                               "domain string -- look the GUID up once with "
                               "`SELECT client_id, domain_fqdn FROM client;` and "
                               "use it directly from then on.")
+    parser.add_argument("--entra-only", action="store_true",
+                         help="[1.0.9] The tenant has no on-premises Active Directory to "
+                              "collect: find, or create on the first run, the client record "
+                              "for the tenant itself (named after the tenant, keyed by its "
+                              "initial *.onmicrosoft.com domain) and record an Entra-only "
+                              "collection run for adaudit.py to evaluate. Use the same "
+                              "command every run. Not with --domain-fqdn or --client-id.")
     parser.add_argument("--include-pta-agents", action="store_true",
                          help="[v0.8.0] Also read pass-through authentication agents (beta). "
                               "Needs OnPremisesPublishingProfiles.ReadWrite.All -- Microsoft "
@@ -3913,8 +4055,12 @@ def parse_args():
 
     if not args.version and (not args.tenant_id or not args.app_id):
         parser.error("the following arguments are required: --tenant-id, --app-id")
-    if not args.version and not args.domain_fqdn and not args.client_id:
-        parser.error("one of the following arguments is required: --domain-fqdn, --client-id")
+    if not args.version and args.entra_only and (args.domain_fqdn or args.client_id):
+        parser.error("--entra-only finds the tenant's own client record: do not give "
+                     "--domain-fqdn or --client-id with it")
+    if not args.version and not args.entra_only and not args.domain_fqdn and not args.client_id:
+        parser.error("one of the following arguments is required: --domain-fqdn, --client-id "
+                     "(or --entra-only for a tenant with no on-premises Active Directory)")
     if not args.version and args.client_id:
         # [v1.0.4] a value that is not a GUID failed later with a traceback
         try:
@@ -4063,6 +4209,13 @@ def main():
 
     start_time = datetime.now(timezone.utc)
     completed_steps = []
+    # [1.0.9] --entra-only: this run's sync_run, closed as 'failed' on any abort.
+    entra_run = {"conn": None, "run_id": None}
+
+    def _fail_entra_run(reason):
+        if entra_run["run_id"] is not None:
+            finish_entra_only_run(entra_run["conn"], entra_run["run_id"], False,
+                                  failure_reason=reason)
     try:
         log_info(f"Requesting a Graph token for tenant {args.tenant_id}...")
         graph = GraphClient(args.tenant_id, args.app_id, app_secret)
@@ -4073,9 +4226,21 @@ def main():
         log_success("Connected to PostgreSQL.")
         check_schema_version(pg_conn)
 
-        client_id = resolve_client_id(pg_conn, domain_fqdn=args.domain_fqdn, client_id_override=args.client_id)
-        log_success(f"Resolved client record for "
-                    f"{'client_id=' + args.client_id if args.client_id else args.domain_fqdn}.")
+        if args.entra_only:
+            client_id, tenant_guid, initial_domain, tenant_name, created = \
+                resolve_entra_only_client(pg_conn, graph)
+            log_success(f"{'Created' if created else 'Found'} the Entra-only client record for "
+                        f"{tenant_name} ({initial_domain}).")
+            entra_run["conn"] = pg_conn
+            entra_run["run_id"] = start_entra_only_run(pg_conn, client_id, tenant_guid,
+                                                       initial_domain)
+            log_info(f"Entra-only collection run recorded: run_id={entra_run['run_id']} "
+                     "(no on-premises Active Directory is collected for this client).")
+        else:
+            client_id = resolve_client_id(pg_conn, domain_fqdn=args.domain_fqdn,
+                                          client_id_override=args.client_id)
+            log_success(f"Resolved client record for "
+                        f"{'client_id=' + args.client_id if args.client_id else args.domain_fqdn}.")
 
         log_header("Collecting Users from Microsoft Graph")
         users = fetch_all_users(graph)
@@ -4084,9 +4249,11 @@ def main():
         user_link = sync_entra_users(pg_conn, client_id, users)
         total, matched = user_link["total"], user_link["matched"]
         completed_steps.append("users")
-        log_info(f"  {matched} user(s) linked to their AD account ({user_link['matched_by_anchor']} "
-                 f"through the sync anchor); {user_link['likely']} unlinked user(s) share an "
-                 f"e-mail address with an AD user (likely links)")
+        if not args.entra_only:
+            log_info(f"  {matched} user(s) linked to their AD account "
+                     f"({user_link['matched_by_anchor']} through the sync anchor); "
+                     f"{user_link['likely']} unlinked user(s) share an e-mail address with an "
+                     f"AD user (likely links)")
 
         log_header("Collecting Directory Role Membership from Microsoft Graph")
         role_members = fetch_directory_roles_with_members(graph)
@@ -4162,14 +4329,21 @@ def main():
         history_results = update_entra_change_history(pg_conn, client_id, ctx)
         completed_steps.append("change history")
 
+        if entra_run["run_id"] is not None:
+            finish_entra_only_run(pg_conn, entra_run["run_id"], True, objects_seen=total)
+
         log_header("Run Summary")
         duration = (datetime.now(timezone.utc) - start_time).total_seconds()
         print(f"  {_C.WHITE}Duration:{_C.RESET}                     {duration:.1f}s")
         print(f"  {_C.WHITE}Users fetched from Graph:{_C.RESET}      {total}")
-        print(f"  {_C.GREEN}Matched to on-prem AD:{_C.RESET}         {matched}"
-              f" ({user_link['matched_by_anchor']} by sync anchor)")
-        print(f"  {_C.YELLOW}Cloud-only/unmatched:{_C.RESET}          {total - matched}"
-              f" ({user_link['likely']} with a likely AD match by e-mail address)")
+        if args.entra_only:
+            print(f"  {_C.WHITE}Mode:{_C.RESET}                         Entra only (no "
+                  f"on-premises AD; sync_run {entra_run['run_id']})")
+        else:
+            print(f"  {_C.GREEN}Matched to on-prem AD:{_C.RESET}         {matched}"
+                  f" ({user_link['matched_by_anchor']} by sync anchor)")
+            print(f"  {_C.YELLOW}Cloud-only/unmatched:{_C.RESET}          {total - matched}"
+                  f" ({user_link['likely']} with a likely AD match by e-mail address)")
         print(f"  {_C.WHITE}Directory role memberships:{_C.RESET}    {role_member_count}")
         print(f"  {_C.WHITE}Security Defaults enabled:{_C.RESET}     {security_defaults_enabled}")
         print(f"  {_C.WHITE}Conditional Access policies:{_C.RESET}   {ca_policy_count}")
@@ -4192,14 +4366,17 @@ def main():
     except CollectorAbort as exc:
         log_error(str(exc))
         log_partial_run(completed_steps)
+        _fail_entra_run(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
         log_warn(f"Aborting due to {INTERRUPTED_BY}...")
         log_partial_run(completed_steps)
+        _fail_entra_run(f"interrupted ({INTERRUPTED_BY})")
         sys.exit(130)
-    except Exception:
+    except Exception as exc:
         log_error("Unexpected error -- full traceback follows.")
         log_partial_run(completed_steps)
+        _fail_entra_run(f"unexpected error: {exc!r}")
         raise
 
 

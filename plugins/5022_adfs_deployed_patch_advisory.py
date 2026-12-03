@@ -51,14 +51,21 @@ Data: ad_adfs_dkm_object, directory_object, acl_edge, ad_computer,
 gmsa_password_reader_edge, v_effective_group_membership,
 entra_domain_federation, entra_collection_status. Identity = the farm
 container object.
+
+[v1.1] Runs on an Entra-only run (no on-premises AD, entra_graph_collector.py
+--entra-only): no farm can be found there, so a domain federated to AD FS
+gives the federation-only finding, whose summary now says the farm was not
+found in the collected AD rather than that another domain or forest hosts it
+(runs_without_ad).
 """
 
 PLUGIN = {
     "plugin_id": 5022,
     "category": "Hybrid Identity",
     "name": "AD FS Is Deployed -- Confirm the July and October 2026 AD FS Updates",
-    "version": "1.0",
-    "revision_date": "2026-11-01",
+    "version": "1.1",
+    "revision_date": "2026-12-03",
+    "runs_without_ad": True,
     "control_id": "ADFS-5022",
     "framework_tags": [
         "NIST-800-53-SI-2",
@@ -268,7 +275,8 @@ PLUGIN = {
             'medium',
             'Entra ID federates ' || fs.adfs_domains || ' domain(s) to AD FS ('
                 || array_to_string(ARRAY(SELECT jsonb_array_elements_text(fs.adfs_sts_hosts)), ', ')
-                || ') but no AD FS farm is in this domain (another domain or forest hosts it). Confirm the '
+                || ') but no AD FS farm was found in the collected Active Directory (another domain or '
+                || 'forest hosts it, or the AD is not collected). Confirm the '
                 || 'July 2026 (CVE-2026-56155, exploited in the wild) and October 2026 (CVE-2026-108131, '
                 || 'CVE-2026-96222, Critical) AD FS updates are installed on that farm',
             jsonb_build_object(

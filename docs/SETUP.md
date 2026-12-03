@@ -179,6 +179,10 @@ Data collected since the backup is lost; the next run collects it again.
   security filtering need the account added with Read
   (`PERMISSIONS.md`, section 2.4). See "Collecting Group Policy content"
   below.
+- **For a tenant with no on-premises Active Directory**, only the
+  PostgreSQL server and the App Registration below are needed: no domain
+  controller and no bind account (see "Tenants with no on-premises Active
+  Directory" in section 7).
 - **If Entra ID collection is also wanted**: an App Registration's
   tenant ID, application (client) ID, and client secret (step-by-step
   setup for the client's Entra administrator: `PERMISSIONS.md`, section
@@ -372,6 +376,40 @@ python3 entra_graph_collector.py \
 
 This creates its own timestamped log:
 `entra-graph-collector-results_<timestamp>.log`.
+
+**Tenants with no on-premises Active Directory (Entra only):** skip
+Step 1 and run Step 2 with `--entra-only` instead of `--domain-fqdn` or
+`--client-id`:
+
+```
+python3 entra_graph_collector.py \
+  --tenant-id <tenant-id> \
+  --app-id <app-id> \
+  --entra-only \
+  --pg-host <your-postgres-host> \
+  --pg-user <your-postgres-user> \
+  --pg-dbname <your-database-name>
+```
+
+Use the same command every time. The first run creates the client
+record for the tenant itself, named after the tenant and keyed by its
+initial `*.onmicrosoft.com` domain; later runs find it. Every run is
+recorded as an Entra-only collection, which Step 3 evaluates. Nothing
+else is needed: no domain controller, no bind account, and the same App
+Registration and permissions as for a hybrid tenant (`PERMISSIONS.md`).
+
+In the Step 3 results, every check that needs AD data is NOT ASSESSED
+(it is not run, and it never reads as a pass), and the AD inventory tabs
+(users, computers, groups, subnets) are left out. The Summary tab and
+the console say the run was Entra-only. The "Entra Accounts Not Linked
+to AD" tab then lists every Entra user in the tenant. `--skip-entra` is
+refused for an Entra-only client, since nothing would be left to run.
+
+If the organization later collects an on-premises AD as well, collect it
+as a new hybrid client (Step 1, then Step 2 with `--domain-fqdn`). An AD
+domain can never be named `*.onmicrosoft.com`, so its data never mixes
+with the Entra-only client's history. `--entra-only` refuses a client
+that already has AD collections.
 
 **Step 3 -- run the findings analysis:**
 
